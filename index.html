@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<!--
+  QRコード読み取りページ（GitHub Pages：https://s09060787615-bit.github.io/qr-reader/）
+  商品管理GASの画面（Googleの枠の中）ではカメラを起動できなくなったため、読み取りだけをこのページで行う。
+  ・GASの画面が qrReader.html の QrScan.open() でこのページを別タブ（ポップアップ）で開く
+  ・読み取った文字は、開いた画面へ postMessage で返す（{ type: 'qr-scan', code }）
+  ・mode=multi（連続読み取り）のときは閉じずに次を待ち、GAS画面からの結果（qr-status）を下に表示する
+  ・開いた画面とつながっていない（直接開いた等）ときは、読み取った文字を表示してコピーできるようにする
+  このページは公開されるので、IDや鍵などは書かない。
+  直したら GitHub のリポジトリ qr-reader の index.html に上書きする（1〜2分で反映）。
+-->
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>QRコード読み取り</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 12px;
+      background: #f3f4f6; color: #1f2937;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Helvetica Neue", Arial, "Noto Sans JP", "Meiryo", sans-serif;
+      font-size: 16px;
+    }
+    .wrap { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+    h1 { font-size: 19px; margin: 0; }
+    #reader { width: 100%; background: #000; border-radius: 12px; overflow: hidden; min-height: 240px; }
+    .status {
+      padding: 10px 12px; border-radius: 8px; background: #fff; border: 1px solid #e5e7eb;
+      white-space: pre-wrap; line-height: 1.5; min-height: 46px;
+    }
+    .status.ok { background: #ecfdf5; border-color: #6ee7b7; color: #047857; font-weight: 600; }
+    .status.error { background: #fef2f2; border-color: #fca5a5; color: #b91c1c; font-weight: 600; }
+    .status.processing { background: #eef2ff; border-color: #c7d2fe; color: #4338ca; }
+    button {
+      font: inherit; font-size: 16px; padding: 12px; border: none; border-radius: 8px;
+      background: #4b5563; color: #fff; cursor: pointer; width: 100%;
+    }
+    button.primary { background: #4f46e5; }
+    button[hidden] { display: none; }
+    .result { display: flex; flex-direction: column; gap: 8px; }
+    .result[hidden] { display: none; }
+    .result input { font: inherit; padding: 10px; border: 1px solid #d1d5db; border-radius: 8px; width: 100%; }
+    .note { font-size: 13px; color: #6b7280; }
+    .camera-focus-indicator {
+      position: absolute; width: 70px; height: 70px; border: 2px solid #facc15; border-radius: 8px;
+      transform: translate(-50%, -50%); pointer-events: none; display: none; z-index: 10;
+    }
+    .camera-focus-indicator.active { display: block; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1 id="title">QRコード読み取り</h1>
+    <div id="reader"></div>
+    <div id="status" class="status">カメラを起動しています…</div>
+
+    <!-- 開いた画面とつながっていないとき：読み取った文字をコピーして元の画面に貼り付ける -->
+    <div id="result" class="result" hidden>
+      <input id="resultText" type="text" readonly>
+      <button type="button" class="primary" onclick="copyResult()">コピーする</button>
+      <button type="button" onclick="scanAgain()">もう一度読み取る</button>
+      <div class="note">元の画面の入力欄に貼り付けてください。</div>
+    </div>
+
+    <button type="button" id="closeBtn" onclick="closePage()">閉じる</button>
+  </div>
+
+<script>
+  // ------------------------------------------
+  // 開いた画面（GAS）とのやり取り
+  // ------------------------------------------
+  const params = new URLSearchParams(location.search);
+  const MULTI = params.get('mode') === 'multi';
+  // 返し先は GAS の画面（*.googleusercontent.com）だけ
+  const PARENT_ORIGIN = /^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/.test(params.get('origin') || '')
+    ? params.get('origin') : '';
+  const parentWin = PARENT_ORIGIN && window.opener && !window.opener.closed ? window.opener : null;
+
+  const statusEl = document.getElementById('status');
+  if (params.get('title')) {
+    document.getElementById('title').textContent = params.get('title');
+    document.title = params.get('title');
+  }
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text;
+    statusEl.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  function sendToParent(data) {
+    if (!parentWin) return false;
+    try {
+      parentWin.postMessage(data, PARENT_ORIGIN);
+      return true;
+    } catch (e) {
+      console.error('元の画面に送れませんでした', e);
+      return false;
+    }
+  }
+
+  // GAS画面からの結果表示（連続読み取り）と、閉じる指示
+  window.addEventListener('message', function(event) {
+    if (!parentWin || event.source !== parentWin || event.origin !== PARENT_ORIGIN) return;
+    const data = event.data || {};
+    if (data.type === 'qr-status') {
+      setStatus(String(data.message || ''), data.kind || '');
+      // 処理中の表示の間は次を読まない（結果が来たら少し置いて再開）
+      if (data.kind !== 'processing') resumeAfter(1200);
+    } else if (data.type === 'qr-close') {
+      closePage(true);
+    }
+  });
+
+  // ------------------------------------------
+  // カメラ
+  // ------------------------------------------
+  let scanner = null;
+  let paused = false;        // 結果待ち・読み取り後は次を読まない
+  let resumeTimer = null;
+  let lastCode = '';
+  let lastTime = 0;
+
+  function resumeAfter(ms) {
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(function() { paused = false; }, ms);
+  }
+
+  async function startCamera() {
+    if (typeof Html5Qrcode === 'undefined') {
+      setStatus('読み取りの部品を読み込めませんでした。ページを再読み込みしてください。', 'error');
+      return;
+    }
+    setStatus('カメラを起動しています…');
+    try {
+      if (!scanner) scanner = new Html5Qrcode('reader');
+      await scanner.start(
+        { facingMode: 'environment' },
+        {
+          fps: 10,
+          qrbox: function(w, h) {
+            const size = Math.floor(Math.min(w * 0.8, h * 0.8, 280));
+            return { width: size, height: size };
+          },
+          aspectRatio: 1.0
+        },
+        onDecoded,
+        function() { /* 読み取り途中のエラーは無視 */ }
+      );
+      setStatus(params.get('msg') || 'QRコードを枠内に合わせてください');
+      applyCameraZoom('reader');
+    } catch (error) {
+      console.error('カメラ起動エラー', error);
+      const name = error && error.name ? error.name : String(error);
+      setStatus(
+        /NotAllowed|Permission/i.test(name)
+          ? 'カメラの使用が許可されていません。\nブラウザの設定でこのページ（github.io）のカメラを「許可」にして、再読み込みしてください。'
+          : 'カメラを起動できませんでした。\n' + name,
+        'error');
+    }
+  }
+
+  async function stopCamera() {
+    if (!scanner) return;
+    try { if (scanner.isScanning) await scanner.stop(); } catch (e) { console.log('カメラ停止', e); }
+  }
+
+  function onDecoded(decodedText) {
+    const code = String(decodedText || '').trim();
+    if (!code || paused) return;
+    // 同じQRを続けて読まない
+    const now = Date.now();
+    if (code === lastCode && now - lastTime < 3000) return;
+    lastCode = code;
+    lastTime = now;
+    paused = true;
+    if (navigator.vibrate) navigator.vibrate(80);
+
+    if (!sendToParent({ type: 'qr-scan', code: code })) {
+      // 元の画面とつながっていない：表示してコピーしてもらう
+      stopCamera();
+      document.getElementById('resultText').value = code;
+      document.getElementById('result').hidden = false;
+      setStatus('読み取りました：' + code + '\n元の画面とつながっていないため、コピーして貼り付けてください。', 'ok');
+      return;
+    }
+
+    if (MULTI) {
+      setStatus('読み取りました：' + code + '\n処理中…', 'processing');
+      // 元の画面から結果が来なくても、しばらくしたら次を読めるようにする
+      resumeAfter(8000);
+    } else {
+      setStatus('読み取りました：' + code, 'ok');
+      closePage(true);
+    }
+  }
+
+  function copyResult() {
+    const input = document.getElementById('resultText');
+    input.select();
+    const done = function() { setStatus('コピーしました：' + input.value, 'ok'); };
+    if (navigator.clipboard) navigator.clipboard.writeText(input.value).then(done, function() { document.execCommand('copy'); done(); });
+    else { document.execCommand('copy'); done(); }
+  }
+
+  function scanAgain() {
+    document.getElementById('result').hidden = true;
+    paused = false;
+    lastCode = '';
+    startCamera();
+  }
+
+  let closed = false;
+  async function closePage(fromScan) {
+    if (closed) return;
+    closed = true;
+    await stopCamera();
+    sendToParent({ type: 'qr-closed' });
+    window.close();
+    // 閉じられなかったとき（自分で開いたタブなど）
+    setTimeout(function() {
+      setStatus(fromScan ? statusEl.textContent + '\nこのタブを閉じて、元の画面に戻ってください。' : 'このタブを閉じて、元の画面に戻ってください。',
+        fromScan ? 'ok' : '');
+    }, 300);
+  }
+
+  // タブを閉じたとき・別の画面に移ったときも、元の画面に知らせる
+  window.addEventListener('pagehide', function() {
+    if (!closed) sendToParent({ type: 'qr-closed' });
+  });
+
+  // ------------------------------------------
+  // 2倍ズームとタップでピント合わせ（もとは商品管理GASの cameraZoom.html）
+  // ------------------------------------------
+  const CAMERA_ZOOM = 2;
+
+  async function applyCameraZoom(readerId, zoom = CAMERA_ZOOM) {
+    enableCameraTapFocus(readerId);
+    const track = await waitForCameraTrack(readerId);
+    if (!track || typeof track.getCapabilities !== 'function') return;
+    try {
+      const capabilities = track.getCapabilities();
+      if (!capabilities.zoom) return;
+      const minZoom = capabilities.zoom.min ?? 1;
+      const maxZoom = capabilities.zoom.max ?? 1;
+      await track.applyConstraints({ advanced: [{ zoom: Math.max(minZoom, Math.min(zoom, maxZoom)) }] });
+    } catch (error) {
+      console.log('ズーム設定に失敗しました', error);
+    }
+  }
+
+  // 映像をタップした位置にピントを合わせる（非対応の端末は枠だけ出す）
+  function enableCameraTapFocus(readerId) {
+    const reader = document.getElementById(readerId);
+    if (!reader || reader.dataset.tapFocus === 'on') return;
+    reader.dataset.tapFocus = 'on';
+    if (getComputedStyle(reader).position === 'static') reader.style.position = 'relative';
+
+    let indicatorTimer = null;
+    let revertTimer = null;
+
+    reader.addEventListener('click', async function(event) {
+      const video = reader.querySelector('video');
+      const track = video && video.srcObject && video.srcObject.getVideoTracks
+        ? video.srcObject.getVideoTracks()[0] : null;
+      if (!video || !track) return;
+
+      const rect = video.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right ||
+          event.clientY < rect.top || event.clientY > rect.bottom) return;
+
+      let indicator = reader.querySelector('.camera-focus-indicator');
+      if (!indicator) {
+        indicator = document.createElement('div');
+        indicator.className = 'camera-focus-indicator';
+        reader.appendChild(indicator);
+      }
+      const readerRect = reader.getBoundingClientRect();
+      indicator.style.left = (event.clientX - readerRect.left) + 'px';
+      indicator.style.top = (event.clientY - readerRect.top) + 'px';
+      indicator.classList.add('active');
+      clearTimeout(indicatorTimer);
+      indicatorTimer = setTimeout(function() { indicator.classList.remove('active'); }, 1200);
+
+      if (typeof track.getCapabilities !== 'function') return;
+      try {
+        const capabilities = track.getCapabilities();
+        const modes = capabilities.focusMode || [];
+        const constraint = {};
+        if (capabilities.pointsOfInterest) {
+          constraint.pointsOfInterest = [{
+            x: (event.clientX - rect.left) / rect.width,
+            y: (event.clientY - rect.top) / rect.height
+          }];
+        }
+        if (modes.indexOf('single-shot') !== -1) constraint.focusMode = 'single-shot';
+        else if (modes.indexOf('continuous') !== -1) constraint.focusMode = 'continuous';
+        if (!constraint.focusMode && !constraint.pointsOfInterest) return;
+
+        const currentZoom = track.getSettings ? track.getSettings().zoom : undefined;
+        if (currentZoom) constraint.zoom = currentZoom;
+        await track.applyConstraints({ advanced: [constraint] });
+
+        clearTimeout(revertTimer);
+        if (constraint.focusMode === 'single-shot' && modes.indexOf('continuous') !== -1) {
+          revertTimer = setTimeout(function() {
+            const back = { focusMode: 'continuous' };
+            if (currentZoom) back.zoom = currentZoom;
+            track.applyConstraints({ advanced: [back] }).catch(function() {});
+          }, 1500);
+        }
+      } catch (error) {
+        console.log('ピント合わせに失敗しました', error);
+      }
+    });
+  }
+
+  async function waitForCameraTrack(readerId, timeoutMs = 3000) {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+      const video = document.querySelector('#' + readerId + ' video');
+      const track = video && video.srcObject && video.srcObject.getVideoTracks
+        ? video.srcObject.getVideoTracks()[0] : null;
+      if (track) return track;
+      await new Promise(function(resolve) { setTimeout(resolve, 100); });
+    }
+    return null;
+  }
+
+  startCamera();
+</script>
+</body>
+</html>
